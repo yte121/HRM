@@ -176,8 +176,28 @@ def init_train_state(config: PretrainConfig, train_metadata: PuzzleDatasetMetada
     # Model
     model, optimizers, optimizer_lrs = create_model(config, train_metadata, world_size=world_size)
 
+    step = 0
+
+    # Check for checkpoint to resume from
+    if config.checkpoint_path and os.path.isdir(config.checkpoint_path):
+        # Find the latest training state checkpoint
+        checkpoints = [f for f in os.listdir(config.checkpoint_path) if f.startswith("training_state_") and f.endswith(".pt")]
+        if checkpoints:
+            latest_checkpoint_file = max(checkpoints, key=lambda f: int(f.split('_')[2].split('.')[0]))
+            latest_checkpoint_path = os.path.join(config.checkpoint_path, latest_checkpoint_file)
+
+            print(f"Resuming training from checkpoint: {latest_checkpoint_path}")
+            checkpoint = torch.load(latest_checkpoint_path, map_location="cpu")
+
+            model.load_state_dict(checkpoint['model_state_dict'])
+            for opt, state_dict in zip(optimizers, checkpoint['optimizer_state_dicts']):
+                opt.load_state_dict(state_dict)
+
+            step = checkpoint['step']
+            print(f"Resumed from step {step}")
+
     return TrainState(
-        step=0,
+        step=step,
         total_steps=total_steps,
 
         model=model,
@@ -188,12 +208,25 @@ def init_train_state(config: PretrainConfig, train_metadata: PuzzleDatasetMetada
 
 
 def save_train_state(config: PretrainConfig, train_state: TrainState):
-    # FIXME: Only saved model.
     if config.checkpoint_path is None:
         return
 
     os.makedirs(config.checkpoint_path, exist_ok=True)
-    torch.save(train_state.model.state_dict(), os.path.join(config.checkpoint_path, f"step_{train_state.step}"))
+
+    # --- Save full checkpoint for resuming ---
+    full_checkpoint_path = os.path.join(config.checkpoint_path, f"training_state_{train_state.step}.pt")
+    checkpoint = {
+        'step': train_state.step,
+        'model_state_dict': train_state.model.state_dict(),
+        'optimizer_state_dicts': [opt.state_dict() for opt in train_state.optimizers],
+    }
+    torch.save(checkpoint, full_checkpoint_path)
+    # print(f"Saved full training state to {full_checkpoint_path}")
+
+    # --- Save model-only checkpoint for evaluation (maintaining original behavior) ---
+    model_checkpoint_path = os.path.join(config.checkpoint_path, f"step_{train_state.step}")
+    torch.save(train_state.model.state_dict(), model_checkpoint_path)
+    # print(f"Saved model state to {model_checkpoint_path} for evaluation")
 
 
 def compute_lr(base_lr: float, config: PretrainConfig, train_state: TrainState):
@@ -240,6 +273,9 @@ def train_batch(config: PretrainConfig, train_state: TrainState, batch: Any, glo
             
         optim.step()
         optim.zero_grad()
+
+    # Update target network
+    train_state.model.update_target_network()
 
     # Reduce metrics
     if len(metrics):

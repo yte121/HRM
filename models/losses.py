@@ -46,6 +46,10 @@ class ACTLossHead(nn.Module):
     def initial_carry(self, *args, **kwargs):
         return self.model.initial_carry(*args, **kwargs)  # type: ignore
 
+    def update_target_network(self):
+        if hasattr(self.model, 'update_target_network'):
+            self.model.update_target_network()
+
     def forward(
         self,
         return_keys: Sequence[str],

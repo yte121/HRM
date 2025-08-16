@@ -53,6 +53,8 @@ class HierarchicalReasoningModel_ACTV1Config(BaseModel):
     # Halting Q-learning config
     halt_max_steps: int
     halt_exploration_prob: float
+    q_head_bias_init: float = -5.0
+    q_target_update_tau: float = 0.005
 
     forward_dtype: str = "bfloat16"
 
@@ -112,6 +114,7 @@ class HierarchicalReasoningModel_ACTV1_Inner(nn.Module):
         self.embed_tokens = CastedEmbedding(self.config.vocab_size, self.config.hidden_size, init_std=embed_init_std, cast_to=self.forward_dtype)
         self.lm_head      = CastedLinear(self.config.hidden_size, self.config.vocab_size, bias=False)
         self.q_head       = CastedLinear(self.config.hidden_size, 2, bias=True)
+        self.q_head_target = CastedLinear(self.config.hidden_size, 2, bias=True)
 
         self.puzzle_emb_len = -(self.config.puzzle_emb_ndim // -self.config.hidden_size)  # ceil div
         if self.config.puzzle_emb_ndim > 0:
@@ -141,7 +144,8 @@ class HierarchicalReasoningModel_ACTV1_Inner(nn.Module):
         # Init Q to (almost) zero for faster learning during bootstrapping
         with torch.no_grad():
             self.q_head.weight.zero_()
-            self.q_head.bias.fill_(-5)  # type: ignore
+            self.q_head.bias.fill_(self.config.q_head_bias_init)  # type: ignore
+            self.q_head_target.load_state_dict(self.q_head.state_dict())
 
     def _input_embeddings(self, input: torch.Tensor, puzzle_identifiers: torch.Tensor):
         # Token embedding
@@ -225,6 +229,13 @@ class HierarchicalReasoningModel_ACTV1(nn.Module):
     def puzzle_emb(self):
         return self.inner.puzzle_emb
 
+    @torch.no_grad()
+    def update_target_network(self):
+        tau = self.config.q_target_update_tau
+
+        for param, target_param in zip(self.inner.q_head.parameters(), self.inner.q_head_target.parameters()):
+            target_param.data.copy_(tau * param.data + (1.0 - tau) * target_param.data)
+
     def initial_carry(self, batch: Dict[str, torch.Tensor]):
         batch_size = batch["inputs"].shape[0]
 
@@ -276,7 +287,9 @@ class HierarchicalReasoningModel_ACTV1(nn.Module):
                 # NOTE: No replay buffer and target networks for computing target Q-value.
                 # As batch_size is large, there're many parallel envs.
                 # Similar concept as PQN https://arxiv.org/abs/2407.04811
-                next_q_halt_logits, next_q_continue_logits = self.inner(new_inner_carry, new_current_data)[-1]
+                with torch.no_grad():
+                    next_q_logits_target = self.inner.q_head_target(new_inner_carry.z_H[:, 0]).to(torch.float32)
+                next_q_halt_logits, next_q_continue_logits = next_q_logits_target[..., 0], next_q_logits_target[..., 1]
                 
                 outputs["target_q_continue"] = torch.sigmoid(torch.where(is_last_step, next_q_halt_logits, torch.maximum(next_q_halt_logits, next_q_continue_logits)))
 

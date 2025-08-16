@@ -5,6 +5,8 @@ loss:
 
 halt_exploration_prob: 0.1
 halt_max_steps: 16
+q_head_bias_init: -5.0
+q_target_update_tau: 0.005
 
 H_cycles: 2
 L_cycles: 2
